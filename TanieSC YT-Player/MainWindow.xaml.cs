@@ -38,6 +38,22 @@ namespace TanieSC_YT_Player
         private PlayerBridge? _bridge;
         private CancellationTokenSource? _searchCts;
 
+        // ── Infinite-scroll search state ────────────────────────────────────
+        // Holds the live YouTube result enumerator so we can keep pulling
+        // more pages as the user scrolls.
+        private IAsyncEnumerator<TrackInfo>? _searchEnumerator;
+
+        // The enumerator that a LoadNextBatchAsync call is currently driving.
+        // Used to prevent two batches for the same enumerator running at once
+        // (e.g. rapid ScrollChanged events) while still allowing a new search
+        // to start while an old one is mid-flight.
+        private IAsyncEnumerator<TrackInfo>? _loadingEnumerator;
+
+        // Dedup guard — YouTube pagination occasionally repeats a video ID.
+        private readonly HashSet<string> _seenResultIds = [];
+
+        private const int SearchPageSize = 25;
+
         private double _lastPosition;
         private double _lastDuration;
         private string? _currentVideoProxy;
@@ -53,6 +69,16 @@ namespace TanieSC_YT_Player
             InitializeComponent();
             ResultsList.ItemsSource = _results;
             FavoritesList.ItemsSource = _favoritesView;   // ← was _favorites
+
+            // Infinite-scroll: ScrollViewer.ScrollChanged bubbles up from the
+            // ListBox's internal ScrollViewer, so AddHandler on the ListBox
+            // catches it. We use AddHandler (not the ScrollViewer.ScrollChanged
+            // event directly) because the ScrollViewer is inside the ListBox
+            // template, not accessible from XAML.
+            ResultsList.AddHandler(
+                ScrollViewer.ScrollChangedEvent,
+                new ScrollChangedEventHandler(ResultsList_ScrollChanged));
+
 
             LoadFavorites();
 
@@ -149,8 +175,16 @@ namespace TanieSC_YT_Player
             SaveFavorites();
 
             _searchCts?.Cancel();
-            _searchCts?.Dispose();
+            // Don't Dispose — a pending enumerator may still be using the token.
             _searchCts = null;
+
+            // Dispose the enumerator if it's idle. If a batch is still running,
+            // its own cleanup will dispose it after it observes cancellation.
+            if (_searchEnumerator is not null && _loadingEnumerator != _searchEnumerator)
+            {
+                try { await _searchEnumerator.DisposeAsync(); } catch { }
+                _searchEnumerator = null;
+            }
 
             if (_bridge is not null)
                 await _bridge.DisposeAsync();
@@ -236,41 +270,147 @@ namespace TanieSC_YT_Player
             var q = SearchBox.Text?.Trim();
             if (string.IsNullOrWhiteSpace(q)) return;
 
+            // Cancel any in-flight search. We do NOT Dispose the old CTS here —
+            // a still-awaiting enumerator might be holding onto its token, and
+            // disposing mid-flight can surface as ObjectDisposedException.
+            // The GC's finalizer will clean it up.
             _searchCts?.Cancel();
             _searchCts = new CancellationTokenSource();
             var ct = _searchCts.Token;
 
+            // Dispose an idle previous enumerator. If one is still being driven
+            // by a running LoadNextBatchAsync, that batch's cleanup will
+            // dispose it after it observes the cancellation.
+            if (_searchEnumerator is not null && _loadingEnumerator != _searchEnumerator)
+            {
+                try { await _searchEnumerator.DisposeAsync(); } catch { }
+                _searchEnumerator = null;
+            }
+
             // Unsubscribe from old results that aren't favorites anymore.
             foreach (var t in _results.ToList())
                 if (!_favorites.Contains(t)) EnsureUnsubscribed(t);
+
             _results.Clear();
+            _seenResultIds.Clear();
 
             StatusSearch.Text = $"Searching: {q} …";
-            SearchButton.IsEnabled = false;
-
-            const int MaxResults = 30;
-            int count = 0;
 
             try
             {
-                await foreach (var r in _yt.SearchStreamAsync(q, ct))
+                _searchEnumerator = _yt.SearchStreamAsync(q, ct).GetAsyncEnumerator(ct);
+
+                // Load the first page. The rest arrives via scroll events.
+                await LoadNextBatchAsync();
+            }
+            catch (Exception ex)
+            {
+                StatusSearch.Text = "Search failed: " + ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// Pull the next SearchPageSize results off the active enumerator.
+        /// Called once from RunSearchAsync (first page) and thereafter from
+        /// ResultsList_ScrollChanged whenever the user scrolls near the bottom.
+        /// </summary>
+        private async Task LoadNextBatchAsync()
+        {
+            var enumerator = _searchEnumerator;
+            if (enumerator is null) return;
+            if (_loadingEnumerator == enumerator) return;   // already in flight
+
+            _loadingEnumerator = enumerator;
+            try
+            {
+                int target = _results.Count + SearchPageSize;
+
+                while (_results.Count < target)
                 {
-                    // If we already have this video as a favorite, reuse that
-                    // instance so the checkbox appears pre-checked.
+                    // Bail out if this enumerator was replaced by a newer search.
+                    if (!ReferenceEquals(_searchEnumerator, enumerator)) return;
+
+                    bool hasNext;
+                    try
+                    {
+                        hasNext = await enumerator.MoveNextAsync();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try { await enumerator.DisposeAsync(); } catch { }
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (ReferenceEquals(_searchEnumerator, enumerator))
+                            StatusSearch.Text = "Search failed: " + ex.Message;
+                        try { await enumerator.DisposeAsync(); } catch { }
+                        return;
+                    }
+
+                    // Re-check: a new search may have started during the await.
+                    if (!ReferenceEquals(_searchEnumerator, enumerator))
+                    {
+                        try { await enumerator.DisposeAsync(); } catch { }
+                        return;
+                    }
+
+                    if (!hasNext)
+                    {
+                        // YouTube ran out of results for this query.
+                        _searchEnumerator = null;
+                        try { await enumerator.DisposeAsync(); } catch { }
+
+                        StatusSearch.Text = _results.Count == 0
+                            ? "No results."
+                            : $"Loaded {_results.Count} result(s) — no more.";
+                        return;
+                    }
+
+                    var r = enumerator.Current;
+                    if (!_seenResultIds.Add(r.Id)) continue;   // skip duplicates
+
+                    // Reuse the favorite instance when we have one, so the star
+                    // checkbox stays in sync with the favorites list.
                     TrackInfo t = _favoriteCache.TryGetValue(r.Id, out var cached)
                         ? cached
                         : r;
 
                     EnsureSubscribed(t);
                     _results.Add(t);
-
-                    if (++count >= MaxResults) break;
                 }
-                StatusSearch.Text = $"Loaded {count} result(s).";
+
+                if (ReferenceEquals(_searchEnumerator, enumerator))
+                    StatusSearch.Text =
+                        $"Loaded {_results.Count} result(s) — scroll for more.";
             }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { StatusSearch.Text = "Search failed: " + ex.Message; }
-            finally { SearchButton.IsEnabled = true; }
+            finally
+            {
+                // Only clear our lock if we're still the active loader.
+                if (_loadingEnumerator == enumerator)
+                    _loadingEnumerator = null;
+            }
+        }
+
+        /// <summary>
+        /// Fires whenever the results ListBox's internal ScrollViewer changes.
+        /// Kicks off the next page when the user gets within ~4 items of the
+        /// bottom. Also fires automatically after each page is added (because
+        /// ExtentHeight grows), which naturally "fills the viewport" if the
+        /// first page didn't reach the bottom yet.
+        /// </summary>
+        private async void ResultsList_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (_searchEnumerator is null) return;
+            if (e.ExtentHeight <= 0 || e.ViewportHeight <= 0) return;
+
+            // CanContentScroll=true (WPF ListBox default) means these values are
+            // measured in ITEMS, not pixels. 4 items of runway feels natural.
+            if (e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 4)
+            {
+                try { await LoadNextBatchAsync(); }
+                catch { /* never let a scroll handler crash the app */ }
+            }
         }
 
         // =================================================================
