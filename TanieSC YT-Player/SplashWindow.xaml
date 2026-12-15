@@ -18,7 +18,7 @@
         TextOptions.TextFormattingMode="Display"
         SnapsToDevicePixels="True">
 
-    <Grid Width="320" Height="320">
+    <Grid Width="640" Height="640">
         <Grid.RenderTransform>
             <ScaleTransform x:Name="LogoScaler"
                             ScaleX="0.9" ScaleY="0.9"
@@ -26,15 +26,15 @@
         </Grid.RenderTransform>
 
         <!-- soft cyan glow behind the logo -->
-        <Ellipse Width="240" Height="240"
+        <Ellipse Width="480" Height="480"
                  Fill="#7FD1FF" Opacity="0.12">
             <Ellipse.Effect>
                 <BlurEffect Radius="60"/>
             </Ellipse.Effect>
         </Ellipse>
 
-        <Image Source="wwwroot/tanieSC_128x128.ico"
-               Width="256" Height="256"
+        <Image Source="wwwroot/taniesc_tiktok.png"
+               Width="512" Height="512"
                Stretch="Uniform"
                RenderOptions.BitmapScalingMode="HighQuality"/>
     </Grid>

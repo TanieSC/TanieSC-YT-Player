@@ -161,6 +161,31 @@ namespace TanieSC_YT_Player.Services
             _entries.TryRemove(proxyUrl[(idx + 1)..], out _);
         }
 
+        /// <summary>
+        /// Replace the upstream URL behind an existing proxy key, keeping the key
+        /// itself unchanged. Used for stall recovery: the browser already holds
+        /// the /s/{key} URL, so we must not change it — we just point the key at
+        /// a freshly-resolved CDN URL and let the next range request succeed.
+        /// </summary>
+        public bool UpdateUrl(string proxyUrl, string newUpstreamUrl, string? newMime = null)
+        {
+            if (string.IsNullOrEmpty(proxyUrl) || string.IsNullOrEmpty(newUpstreamUrl))
+                return false;
+
+            var idx = proxyUrl.LastIndexOf('/');
+            if (idx < 0) return false;
+            var key = proxyUrl[(idx + 1)..];
+
+            if (!_entries.TryGetValue(key, out var entry)) return false;
+
+            _entries[key] = new Entry(
+                StripRange(newUpstreamUrl),
+                newMime ?? entry.Mime);
+
+            Log?.Invoke($"updated /s/{key[..Math.Min(8, key.Length)]} → new upstream URL");
+            return true;
+        }
+
         // ─────────────────────────────────────────────────────────────────
         // ACCEPT LOOP
         // ─────────────────────────────────────────────────────────────────

@@ -108,6 +108,32 @@
     var workletReady  = false;     // true once the pitch-shifter loaded
     var workletFailed = false;     // true if we know pitch shift won't work
 
+    // ── Drift-recovery state (fix A) ─────────────────────────────────────
+    // null when idle, or { ahead, behind, audioAhead, startedAt } while we
+    // are actively pausing one element to let the other catch up.
+    var _driftRecovery = null;
+
+    // ── Audio stall state (fix B) ────────────────────────────────────────
+    // setTimeout id for the grace window after an audio 'waiting' event;
+    // cleared on 'playing'.  _pausedByAudioStall records whether we own the
+    // current pause of the video element, so we know to undo it.
+    var _audioStallTimer      = null;
+    var _pausedByAudioStall   = false;
+
+    // True from the moment a new track starts loading until video actually
+    // begins playing. During this window the audio element WILL fire
+    // 'waiting'/'stalled' — that's initial buffering, not a mid-playback
+    // stall, and we must not pause the video (which would interrupt the
+    // still-pending videoEl.play() promise).
+    var _loadingNewTrack = false;
+
+    // Stall-recovery throttle: prevents hammering C# with reconnect requests
+    // if multiple 'stalled' events arrive in quick succession.
+    var _stallRecoveryAt     = 0;
+    var _stallRecoveryActive = false;
+    var _stallRetryCount     = 0;
+
+
     // =====================================================================
     // HELPER FUNCTIONS
     // =====================================================================
@@ -216,6 +242,116 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, ms);
     }
+
+    // =====================================================================
+    // GRAPH LATENCY (fix C)
+    // =====================================================================
+    function getGraphLatency() {
+    if (!workletReady || !audioCtx) return 0.0;
+    var ctx = (audioCtx.baseLatency   || 0)
+            + (audioCtx.outputLatency || 0);
+    var st  = 0.246;   // SoundTouch pipeline (0.121) + ring pre-roll (0.125)
+    return ctx + st;
+    }
+
+    // The audio you HEAR is delayed relative to audioEl.currentTime by:
+    //   • audioCtx.baseLatency      — the browser's minimum scheduling buffer
+    //   • audioCtx.outputLatency    — the device / driver buffer
+    //   • the SoundTouch pipeline   — one sequence window (~121 ms @ 48 kHz)
+    // Hard-coding 0.15 s was close but not close enough: on many machines
+    // the true value is 0.18–0.25 s, so `perceived` was systematically over-
+    // estimated and the drift corrector never settled.  Compute it instead.
+    //function getGraphLatency() {
+    //    if (!workletReady || !audioCtx) return 0.0;
+    //    var ctx = (audioCtx.baseLatency   || 0)
+    //            + (audioCtx.outputLatency || 0);
+    //    var st  = 0.121;
+    //    return ctx + st;
+    //}
+
+    // Seconds of data buffered AHEAD of the element's current playhead.
+    // Returns 0 when currentTime is outside every buffered range (just after
+    // a seek, or playback has passed the buffer).
+    function bufferedSecondsAhead(el) {
+        try {
+            var b = el.buffered, t = el.currentTime;
+            for (var i = 0; i < b.length; i++) {
+                var start = b.start(i), end = b.end(i);
+                if (t >= start && t <= end) return end - t;
+            }
+        } catch (_) {}
+        return 0;
+    }
+
+    // =====================================================================
+    // DRIFT RECOVERY (fix A)
+    // =====================================================================
+    // When two independent media elements drift apart by more than ~2 s the
+    // old code did `audioEl.currentTime = …`, which flushes the network
+    // buffer and forces a fresh CDN fetch — that is exactly what produced
+    // the multi-second silence.  Instead we PAUSE whichever element is ahead
+    // and let the other catch up at 1× speed.  The one exception is a 10 s
+    // safety timeout (audio permanently wedged); only then do we allow a
+    // seek as a last resort.
+    function beginDriftRecovery(drift) {
+        if (_driftRecovery) return;
+
+        var audioAhead = drift > 0;
+        var ahead      = audioAhead ? audioEl  : videoEl;
+        var behind     = audioAhead ? videoEl  : audioEl;
+
+        _driftRecovery = {
+            ahead:      ahead,
+            behind:     behind,
+            audioAhead: audioAhead,
+            startedAt:  performance.now()
+        };
+
+        log('drift recovery START: ' + (audioAhead ? 'audio' : 'video') +
+            ' ahead by ' + Math.abs(drift).toFixed(2) + 's — pausing ' +
+            (audioAhead ? 'audio' : 'video'));
+
+        try { ahead.pause(); } catch (_) {}
+        setState(PLAYER_STATE.BUFFERING);
+    }
+
+    function updateDriftRecovery() {
+        var rec     = _driftRecovery;
+        var elapsed = performance.now() - rec.startedAt;
+
+        // Safety valve: 10 s is an eternity in audio terms; if we're still
+        // recovering after that, the lagging element is wedged.  Fall back
+        // to the seek we were trying to avoid.
+        if (elapsed > 10_000) {
+            log('drift recovery TIMEOUT after ' + (elapsed / 1000).toFixed(1) +
+                's — falling back to seek');
+            try { audioEl.currentTime = videoEl.currentTime + getGraphLatency(); } catch (_) {}
+            try { audioEl.playbackRate = playerState.tempo; } catch (_) {}
+            try { rec.ahead.play(); } catch (_) {}
+            _driftRecovery = null;
+            setState(PLAYER_STATE.PLAYING);
+            return;
+        }
+
+        var gap       = Math.abs(rec.ahead.currentTime - rec.behind.currentTime);
+        var bufAhead  = bufferedSecondsAhead(rec.behind);
+
+        // Three conditions to resume:
+        //   1. lagging element has caught up to <150 ms
+        //   2. lagging element has ≥0.75 s of buffer ahead (won't re-stall)
+        //   3. paused element has enough data to resume smoothly
+        if (gap > 0.15)                                     return;
+        if (rec.behind.readyState < 3 || bufAhead < 0.75)   return;
+        if (rec.ahead.readyState  < 3)                      return;
+
+        log('drift recovery DONE in ' + (elapsed / 1000).toFixed(2) +
+            's (final gap ' + (gap * 1000).toFixed(0) + 'ms)');
+
+        _driftRecovery = null;
+        setState(PLAYER_STATE.PLAYING);
+        try { rec.ahead.play(); } catch (_) {}
+    }
+
 
     // =====================================================================
     // WEB AUDIO GRAPH SETUP
@@ -449,6 +585,11 @@
 
         // Playback paused (by user or by the browser).
         videoEl.addEventListener('pause', function () {
+            // If WE paused video (drift recovery or audio-stall guard), do not
+            // cascade the pause to audio and do not report PAUSED to the user —
+            // the player is still logically playing.
+            if (_driftRecovery || _pausedByAudioStall) return;
+
             if (audioEl && !audioEl.paused) audioEl.pause();
             setState(PLAYER_STATE.PAUSED, { paused: true });
         });
@@ -477,12 +618,104 @@
 
         // Resumed after a stall.
         videoEl.addEventListener('playing', function () {
+            _loadingNewTrack = false;
             setState(PLAYER_STATE.PLAYING, { paused: false });
+        });
+
+        // =====================================================================
+        // AUDIO STALL → C# RECONNECT (fixes the "silence for a few seconds" case)
+        // =====================================================================
+        // The audio element's fetch can get stuck on the CDN side — either a
+        // transient hiccup or googlevideo throttling the range request.  We
+        // can't escape that from JS alone because the URL is fixed.  So we ask
+        // C# to re-resolve the stream and swap the proxy entry behind the same
+        // key, then we reload the element and seek back a hair.
+        //
+        // 'stalled' fires after ~3 s of no bytes.  We only act when the buffer
+        // is genuinely thin (<1 s ahead) so we don't interrupt healthy playback.
+        audioEl.addEventListener('stalled', function () {
+            if (_driftRecovery || _stallRecoveryActive || _loadingNewTrack) return;
+            if (bufferedSecondsAhead(audioEl) > 1.0) return;
+
+            var now = performance.now();
+            if (now - _stallRecoveryAt < 8000) return;   // ≥8 s between attempts
+
+            // Three failed attempts in a row means the track isn't recoverable
+            // right now — surface an error instead of looping forever.
+            if (_stallRetryCount >= 3) {
+                log('audio stall: giving up after 3 refresh attempts');
+                setState(PLAYER_STATE.ERROR, {
+                    errorMessage: 'audio stream repeatedly stalled'
+                });
+                return;
+            }
+
+            _stallRecoveryAt     = now;
+            _stallRecoveryActive = true;
+            _stallRetryCount++;
+
+            log('audio stall critical (buf=' +
+                bufferedSecondsAhead(audioEl).toFixed(2) + 's, attempt ' +
+                _stallRetryCount + ') — requesting stream refresh');
+
+            post({
+                type: 'stall',
+                position: audioEl.currentTime,
+                buffered: bufferedSecondsAhead(audioEl),
+                trackId: playerState.trackId
+            });
         });
 
         // Fatal media errors on either element.
         videoEl.addEventListener('error', onMediaError);
         audioEl.addEventListener('error', onMediaError);
+
+        // =====================================================================
+        // AUDIO STALL GUARD (fix B)
+        // =====================================================================
+        // The video element already pauses playback when IT stalls. But the
+        // audio stream is a separate HTTP connection through the proxy, and the
+        // audio element had NO stall handler — so an audio hiccup let video keep
+        // running silently until the drift corrector kicked in 2 s later.
+        //
+        // We now watch audio 'waiting'.  A 250 ms grace period filters out
+        // micro-stalls that self-heal; if the stall persists, we pause video so
+        // the two elements stay aligned and the user sees BUFFERING (honest
+        // feedback) rather than unexplained silence over a moving picture.
+        //
+        // The 'playing' handler undoes the pause.  If drift recovery (fix A)
+        // owns the pause, we stay out of its way.
+        audioEl.addEventListener('waiting', function () {
+            if (_driftRecovery) return;            // recovery is handling this
+            if (_loadingNewTrack) return;   // ← new guard: initial load, ignore
+            if (videoEl.paused) return;
+
+            clearTimeout(_audioStallTimer);
+            _audioStallTimer = setTimeout(function () {
+                _audioStallTimer = null;
+                if (videoEl.paused || _driftRecovery) return;
+
+                try { videoEl.pause(); } catch (_) {}
+                _pausedByAudioStall = true;
+                setState(PLAYER_STATE.BUFFERING);
+                log('audio stall >250ms — paused video to hold sync');
+            }, 250);
+        });
+
+        audioEl.addEventListener('playing', function () {
+            clearTimeout(_audioStallTimer);
+            _audioStallTimer = null;
+
+            if (_pausedByAudioStall) {
+                _pausedByAudioStall = false;
+                // Successful audio playback means the last stall genuinely recovered —
+                // allow the next stall to refresh without counting against the budget.
+                _stallRetryCount = 0;
+                if (!_driftRecovery) {
+                    try { videoEl.play(); } catch (_) {}
+                }
+            }
+        });
 
         // ---- Announce we're ready ----
         setState(PLAYER_STATE.READY);
@@ -548,41 +781,46 @@
     timePollerId = setInterval(function () {
         if (!videoEl) return;
 
-        // ---- Drift correction (only when both are playing) ----
-        if (audioEl && audioEl.src && !videoEl.paused && !audioEl.paused) {
-            // Worklet adds latency to the audio path. Estimate it.
-            var graphLatency = workletReady ? 0.15 : 0.0;
+        // ── Fix D: keep the AudioContext alive during playback ──────────
+        // Chromium suspends AudioContexts on background/idle/device-change.
+        // While suspended, the worklet stops consuming samples → audioEl
+        // stalls silently and video keeps advancing (silent dropout).
+        // A cheap periodic resume fixes that without waiting for the next
+        // play/pause interaction.
+        if (audioCtx && audioCtx.state === 'suspended' && !videoEl.paused) {
+            audioCtx.resume().catch(function () {});
+        }
+
+        // ── Fix A: recovery in progress? ────────────────────────────────
+        if (_driftRecovery) {
+            updateDriftRecovery();
+        }
+        // ── Normal drift correction (only when both are playing) ────────
+        else if (audioEl && audioEl.src && !videoEl.paused && !audioEl.paused) {
+            var graphLatency = getGraphLatency();
             var perceived    = audioEl.currentTime - graphLatency;
             var drift        = perceived - videoEl.currentTime;
 
             if (Math.abs(drift) > 2.0) {
-                // Catastrophic drift — one hard seek is justified.
-                try { audioEl.currentTime = videoEl.currentTime + graphLatency; } catch (_) {}
-                audioEl.playbackRate = playerState.tempo;
+                // Large drift — PAUSE instead of seek (no buffer flush).
+                beginDriftRecovery(drift);
             }
             else if (Math.abs(drift) > 0.04) {
-                // Small drift — nudge playbackRate by up to 5%.
-                // The -drift * 0.10 formula means "correct 10% of the
-                // drift per tick" — gentle convergence, no overshoot.
                 var adjust = Math.max(-0.05, Math.min(0.05, -drift * 0.10));
                 audioEl.playbackRate = Math.max(
                     0.0625, Math.min(16, playerState.tempo + adjust));
             }
             else if (audioEl.playbackRate !== playerState.tempo) {
-                // In sync — restore the true tempo.
                 audioEl.playbackRate = playerState.tempo;
             }
         }
 
-        // ---- Report current state to C# ----
+        // ---- Report current state to C# ----  (unchanged)
         playerState.position   = videoEl.currentTime || 0;
         playerState.duration   = videoEl.duration    || 0;
         playerState.readyState = videoEl.readyState;
         playerState.paused     = videoEl.paused;
 
-        // How many seconds of buffered data are ahead of the playhead?
-        // Buffered can have multiple ranges (gaps after seeks), so we
-        // look at the end of the LAST range minus current position.
         try {
             var b = videoEl.buffered;
             if (b && b.length > 0) {
@@ -622,6 +860,17 @@
         }
     });
 
+    // Tear down any in-progress recovery / stall state.  Call this from
+    // every ytp.* method that represents a deliberate user action so we
+    // never fight the user's input.
+    function clearRecoveryState() {
+        _driftRecovery = null;
+        if (_audioStallTimer) { clearTimeout(_audioStallTimer); _audioStallTimer = null; }
+        _pausedByAudioStall = false;
+        _stallRecoveryActive = false;
+        _stallRetryCount = 0;
+    }
+
     // =====================================================================
     // PUBLIC API — window.ytp.*
     // =====================================================================
@@ -646,6 +895,8 @@
          * <video> element only. Otherwise we set up both elements.
          */
         load: function (payload) {
+            clearRecoveryState();
+            _loadingNewTrack = true;
             payload = payload || {};
             if (!payload.videoUrl || !payload.audioUrl) {
                 fail('videoUrl and audioUrl required');
@@ -703,6 +954,15 @@
                 var p = videoEl.play();
                 if (p && p.catch) p.catch(function (err) {
                     log('play() rejected: ' + err.message);
+                    // A rejected play() often means pause() interrupted us mid-resolve.
+                    // If we're not actually paused, retry once shortly — by then the
+                    // flag race is over and play() will resolve normally.
+                    setTimeout(function () {
+                        if (videoEl && videoEl.paused && !_driftRecovery) {
+                            var r = videoEl.play();
+                            if (r && r.catch) r.catch(function () {});
+                        }
+                    }, 60);
                 });
             } catch (e) {
                 setState(PLAYER_STATE.ERROR, { errorMessage: e.message });
@@ -714,14 +974,21 @@
         togglePlay: function () {
             if (!videoEl) return;
             setPlaceholderVisible(false);
+            clearRecoveryState();
             videoEl.paused ? videoEl.play() : videoEl.pause();
         },
 
         /** Explicitly start playback. */
-        play:  function () { if (videoEl) videoEl.play(); },
+        play: function () {
+            clearRecoveryState();
+            if (videoEl) videoEl.play();
+        },
 
         /** Explicitly pause playback. */
-        pause: function () { if (videoEl) videoEl.pause(); },
+        pause: function () {
+            clearRecoveryState();
+            if (videoEl) videoEl.pause();
+        },
 
         /**
          * Stop playback and rewind to the beginning. The source stays
@@ -729,6 +996,7 @@
          * network round trip. Also restores the placeholder splash.
          */
         stop: function () {
+            clearRecoveryState();
             setPlaceholderVisible(true);
             try {
                 videoEl.pause();
@@ -738,7 +1006,6 @@
                 audioEl.pause();
                 audioEl.currentTime = 0;
             } catch (_) {}
-
             setState(PLAYER_STATE.READY, {
                 position: 0,
                 paused:   true,
@@ -751,6 +1018,7 @@
         seek: function (seconds) {
             var s = Number(seconds);
             if (!isFinite(s)) return;
+            clearRecoveryState();
             setState(PLAYER_STATE.SEEKING);
             try { videoEl.currentTime = s; } catch (_) {}
             try { audioEl.currentTime = s; } catch (_) {}
@@ -809,6 +1077,45 @@
             if (!isFinite(m)) return;
             playerState.audioOffsetMs = Math.max(-2000, Math.min(2000, m));
             post({ type: 'state', state: snapshot() });
+        },
+
+        /**
+         * Called by C# after it has re-resolved the stream URL and updated the
+         * proxy entry (same key, new upstream).  Reloads the audio element and
+         * resumes at `position`.  'load()' is the only reliable way to abort a
+         * stuck fetch — setting currentTime within the buffered range does not
+         * force a fresh request.
+         */
+        refreshAudio: function (position) {
+            if (!audioEl) return;
+            try {
+                var p = Number(position);
+                if (!isFinite(p) || p < 0) p = audioEl.currentTime;
+                p = Math.max(0, p - 0.3);
+
+                // Hold video while audio reconnects.
+                var wasPlaying = !videoEl.paused;
+                if (wasPlaying && !_pausedByAudioStall) {
+                    try { videoEl.pause(); } catch (_) {}
+                    _pausedByAudioStall = true;
+                }
+
+                // Abort the stuck fetch and start a fresh one at p.
+                audioEl.load();
+                audioEl.currentTime = p;
+                if (wasPlaying) {
+                    var pr = audioEl.play();
+                    if (pr && pr.catch) pr.catch(function () {});
+                }
+
+                log('refreshAudio: reloaded, seeking to ' + p.toFixed(2) + 's');
+            } catch (e) {
+                log('refreshAudio failed: ' + e.message);
+            }
+
+            // Clear the active flag after a short grace so a subsequent
+            // 'stalled' (if the new URL also stalls) can trigger another attempt.
+            setTimeout(function () { _stallRecoveryActive = false; }, 3000);
         },
 
         /** Return the current state as a plain object (for C# to poll). */

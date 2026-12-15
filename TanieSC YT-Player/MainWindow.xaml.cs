@@ -158,6 +158,7 @@ namespace TanieSC_YT_Player
                 _bridge.TimeChanged += Bridge_TimeChanged;
                 _bridge.ErrorOccurred += Bridge_ErrorOccurred;
                 _bridge.LogMessage += Bridge_LogMessage;
+                _bridge.StallDetected += Bridge_StallDetected;
 
                 // 127.0.0.1 is a potentially-trustworthy origin, so
                 // AudioWorklet is available and everything is same-origin.
@@ -243,6 +244,36 @@ namespace TanieSC_YT_Player
 
         private void Bridge_ErrorOccurred(object? sender, PlayerErrorEventArgs e)
             => Dispatcher.Invoke(() => LblStatus.Text = "Player error: " + e.Message);
+
+        private async void Bridge_StallDetected(object? sender, PlayerStallEventArgs e)
+        {
+            // Nothing to do for muxed playback — video and audio share a proxy
+            // key, and swapping it would break the video element too.
+            if (_currentAudioProxy is null || _currentVideoProxy is null) return;
+            if (_currentAudioProxy == _currentVideoProxy) return;
+            if (string.IsNullOrEmpty(e.TrackId)) return;
+            if (_proxy is null || _bridge is null) return;
+
+            try
+            {
+                // Re-resolve only the audio stream. Video is unaffected.
+                var (_, freshAudioUrl) = await _yt.GetStreamsAsync(e.TrackId);
+
+                if (_proxy.UpdateUrl(_currentAudioProxy, freshAudioUrl, "audio/mp4"))
+                {
+                    LblStatus.Text = "Audio stream refreshed.";
+                    await _bridge.RefreshAudioAsync(e.Position);
+                }
+                else
+                {
+                    LblStatus.Text = "Audio refresh: proxy entry no longer exists.";
+                }
+            }
+            catch (Exception ex)
+            {
+                LblStatus.Text = "Audio refresh failed: " + ex.Message;
+            }
+        }
 
         private void Bridge_LogMessage(object? sender, string msg)
         {

@@ -147,6 +147,19 @@ namespace TanieSC_YT_Player.Services
     }
 
     /// <summary>
+    /// Event data for "the audio element's fetch has stalled and the buffer
+    /// is critical".  MainWindow re-resolves the stream URL and swaps the
+    /// proxy entry so the element can retry.
+    /// </summary>
+    public sealed class PlayerStallEventArgs : EventArgs
+    {
+        public double Position { get; init; }   // playhead at the moment of detection
+        public double Buffered { get; init; }   // seconds buffered ahead
+        public string TrackId { get; init; } = "";
+    }
+
+
+    /// <summary>
     /// The bridge between C# (this WPF app) and JavaScript (the player page
     /// inside WebView2). It's a two-way translator:
     ///
@@ -210,6 +223,9 @@ namespace TanieSC_YT_Player.Services
 
         /// <summary>Fires when the page reports a fatal error.</summary>
         public event EventHandler<PlayerErrorEventArgs>? ErrorOccurred;
+
+        /// <summary>Fires when the page detects a critical audio stall.</summary>
+        public event EventHandler<PlayerStallEventArgs>? StallDetected;
 
         /// <summary>Fires for debug messages (like "worklet loaded").</summary>
         public event EventHandler<string>? LogMessage;
@@ -305,6 +321,15 @@ namespace TanieSC_YT_Player.Services
                         ErrorOccurred?.Invoke(this, new PlayerErrorEventArgs
                         {
                             Message = GetString(root, "message") ?? ""
+                        });
+                        break;
+
+                    case "stall":
+                        StallDetected?.Invoke(this, new PlayerStallEventArgs
+                        {
+                            Position = GetDouble(root, "position"),
+                            Buffered = GetDouble(root, "buffered"),
+                            TrackId = GetString(root, "trackId") ?? ""
                         });
                         break;
 
@@ -407,6 +432,13 @@ namespace TanieSC_YT_Player.Services
         /// </summary>
         public Task SetAudioOffsetAsync(double milliseconds)
             => ExecuteAsync($"window.ytp && window.ytp.setAudioOffset({Num(milliseconds)});");
+
+        /// <summary>
+        /// Tell the page that the proxy has a fresh URL behind the audio key.
+        /// The page will reload the audio element and resume at `position`.
+        /// </summary>
+        public Task RefreshAudioAsync(double position)
+            => ExecuteAsync($"window.ytp && window.ytp.refreshAudio({Num(position)});");
 
         /// <summary>
         /// Ask the page for its current state and wait for the answer.
