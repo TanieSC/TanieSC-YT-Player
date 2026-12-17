@@ -108,6 +108,10 @@
     var workletReady  = false;     // true once the pitch-shifter loaded
     var workletFailed = false;     // true if we know pitch shift won't work
 
+    // ── Voice search state ──
+    var voiceRecognition = null;
+    var voiceActive      = false;
+
     // ── Drift-recovery state (fix A) ─────────────────────────────────────
     // null when idle, or { ahead, behind, audioAhead, startedAt } while we
     // are actively pausing one element to let the other catch up.
@@ -561,7 +565,7 @@
         videoEl.addEventListener('loadedmetadata', function () {
             playerState.duration = videoEl.duration || 0;
             playerState.readyState = videoEl.readyState;
-            setState(PLAYER_STATE.READY, { paused: videoEl.paused });
+            setState(PLAYER_STATE.READY, { paused: videoEl.paused, errorMessage: null });
         });
 
         // Enough data to start playing (but not necessarily smooth).
@@ -619,7 +623,7 @@
         // Resumed after a stall.
         videoEl.addEventListener('playing', function () {
             _loadingNewTrack = false;
-            setState(PLAYER_STATE.PLAYING, { paused: false });
+            setState(PLAYER_STATE.PLAYING, { paused: false, errorMessage: null });
         });
 
         // =====================================================================
@@ -706,16 +710,44 @@
             clearTimeout(_audioStallTimer);
             _audioStallTimer = null;
 
+            // Playback actually resumed — clear any previous media error so
+            // C# resets the Server status line and Engine label.
+            playerState.errorMessage = null;
+            _stallRetryCount = 0;
+
+            if (playerState.status === PLAYER_STATE.ERROR ||
+                playerState.status === PLAYER_STATE.LOADING ||
+                playerState.status === PLAYER_STATE.BUFFERING) {
+                setState(PLAYER_STATE.PLAYING, {
+                    paused: false,
+                    errorMessage: null
+                });
+            } else {
+                post({ type: 'state', state: snapshot() });
+            }
+
             if (_pausedByAudioStall) {
                 _pausedByAudioStall = false;
-                // Successful audio playback means the last stall genuinely recovered —
-                // allow the next stall to refresh without counting against the budget.
-                _stallRetryCount = 0;
                 if (!_driftRecovery) {
                     try { videoEl.play(); } catch (_) {}
                 }
             }
         });
+
+       // audioEl.addEventListener('playing', function () {
+       //     clearTimeout(_audioStallTimer);
+       //     _audioStallTimer = null;
+
+       //     if (_pausedByAudioStall) {
+       //         _pausedByAudioStall = false;
+                // Successful audio playback means the last stall genuinely recovered —
+                // allow the next stall to refresh without counting against the budget.
+       //         _stallRetryCount = 0;
+       //         if (!_driftRecovery) {
+       //             try { videoEl.play(); } catch (_) {}
+       //         }
+       //    }
+       // });
 
         // ---- Announce we're ready ----
         setState(PLAYER_STATE.READY);
@@ -1093,6 +1125,10 @@
                 if (!isFinite(p) || p < 0) p = audioEl.currentTime;
                 p = Math.max(0, p - 0.3);
 
+                // Clear old error and report LOADING while the new audio request starts.
+                playerState.errorMessage = null;
+                setState(PLAYER_STATE.LOADING, { errorMessage: null });
+
                 // Hold video while audio reconnects.
                 var wasPlaying = !videoEl.paused;
                 if (wasPlaying && !_pausedByAudioStall) {
@@ -1116,6 +1152,105 @@
             // Clear the active flag after a short grace so a subsequent
             // 'stalled' (if the new URL also stalls) can trigger another attempt.
             setTimeout(function () { _stallRecoveryActive = false; }, 3000);
+        },
+
+        /**
+         * Start voice recognition for search.
+         *
+         * Uses the Web Speech API — webkitSpeechRecognition in Chromium/Edge.
+         * Runs continuously until the browser emits a final result, an error,
+         * or the user clicks the mic button again to stop.
+         *
+         * Interim results are streamed to C# live so the status bar can show
+         * what the user is saying as they say it. On the final result, C# fills
+         * the search box and kicks off the search.
+         */
+        startVoiceSearch: function () {
+            var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SR) {
+                post({
+                    type: 'voice', error: true,
+                    message: 'not-allowed'
+                });
+                return;
+            }
+
+            if (voiceActive) return;   // already listening
+
+            try {
+                voiceRecognition = new SR();
+                voiceRecognition.lang            = 'fil-PH'; //'en-US';
+                voiceRecognition.continuous      = false;   // stop after one final
+                voiceRecognition.interimResults  = true;    // live transcript
+                voiceRecognition.maxAlternatives = 3;
+
+                voiceRecognition.onresult = function (event) {
+                    var interim   = '';
+                    var finalText = '';
+
+                    for (var i = event.resultIndex; i < event.results.length; i++) {
+                        var r = event.results[i];
+                        var transcript = r[0].transcript;
+                        if (r.isFinal) finalText += transcript;
+                        else           interim   += transcript;
+                    }
+
+                    if (finalText) {
+                        post({
+                            type:  'voice',
+                            final: true,
+                            text:  finalText.trim()
+                        });
+                        voiceActive = false;
+                    } else if (interim) {
+                        post({
+                            type:  'voice',
+                            final: false,
+                            text:  interim.trim()
+                        });
+                    }
+                };
+
+                voiceRecognition.onerror = function (event) {
+                    voiceActive = false;
+                    voiceRecognition = null;
+                    post({
+                        type:    'voice',
+                        error:   true,
+                        message: event.error || 'unknown'
+                    });
+                    log('voice error: ' + (event.error || 'unknown'));
+                };
+
+                voiceRecognition.onend = function () {
+                    voiceActive = false;
+                    // Nothing to post — either a final already fired, an error
+                    // already fired, or the user stopped it (which we know about
+                    // from the StopVoiceSearchAsync call).
+                };
+
+                voiceRecognition.start();
+                voiceActive = true;
+                log('voice search started');
+            }
+            catch (e) {
+                voiceActive = false;
+                voiceRecognition = null;
+                post({
+                    type:    'voice',
+                    error:   true,
+                    message: e.message || 'start failed'
+                });
+            }
+        },
+
+        stopVoiceSearch: function () {
+            if (voiceRecognition && voiceActive) {
+                try { voiceRecognition.abort(); } catch (_) {}
+                log('voice search stopped by user');
+            }
+            voiceActive = false;
+            voiceRecognition = null;
         },
 
         /** Return the current state as a plain object (for C# to poll). */

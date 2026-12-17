@@ -37,6 +37,7 @@ namespace TanieSC_YT_Player
         private StreamProxy? _proxy;
         private PlayerBridge? _bridge;
         private CancellationTokenSource? _searchCts;
+        private bool _voiceListening;
 
         // ── Infinite-scroll search state ────────────────────────────────────
         // Holds the live YouTube result enumerator so we can keep pulling
@@ -60,6 +61,7 @@ namespace TanieSC_YT_Player
         private string? _currentAudioProxy;
         private CancellationTokenSource? _playCts;
         private bool _applyingSavedPitch;
+        private string _serverStatusDefault = "Ready.";
         private static readonly SolidColorBrush ShuffleOnBg = new(Color.FromRgb(0x1F, 0x3A, 0x57)); // matches selected item
         private static readonly SolidColorBrush ShuffleOnBorder = new(Color.FromRgb(0x7F, 0xD1, 0xFF));
         private static readonly SolidColorBrush ShuffleOnText = new(Color.FromRgb(0x7F, 0xD1, 0xFF));
@@ -114,7 +116,8 @@ namespace TanieSC_YT_Player
                 //    catch { }
                 //};
 
-                LblStatus.Text = $"Local server ready on {_proxy.BaseUrl}";
+                _serverStatusDefault = $"Local server ready on {_proxy.BaseUrl}";
+                LblStatus.Text = _serverStatusDefault;
 
                 var userData = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -143,9 +146,19 @@ namespace TanieSC_YT_Player
                     options: options);
 
                 await Player.EnsureCoreWebView2Async(env);
-//#if DEBUG
-//                Player.CoreWebView2.OpenDevToolsWindow();
-//#endif
+
+                //#if DEBUG
+                //                Player.CoreWebView2.OpenDevToolsWindow();
+                //#endif
+
+                Player.CoreWebView2.PermissionRequested += (s, e) =>
+                {
+                    if (e.PermissionKind == CoreWebView2PermissionKind.Microphone)
+                    {
+                        e.Handled = true;
+                        e.State = CoreWebView2PermissionState.Allow;
+                    }
+                };
 
                 Player.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
                 Player.CoreWebView2.Settings.AreDevToolsEnabled = false;
@@ -158,6 +171,7 @@ namespace TanieSC_YT_Player
                 _bridge.TimeChanged += Bridge_TimeChanged;
                 _bridge.ErrorOccurred += Bridge_ErrorOccurred;
                 _bridge.LogMessage += Bridge_LogMessage;
+                _bridge.VoiceResult += Bridge_VoiceResult;
                 _bridge.StallDetected += Bridge_StallDetected;
 
                 // 127.0.0.1 is a potentially-trustworthy origin, so
@@ -194,6 +208,11 @@ namespace TanieSC_YT_Player
                 await _proxy.DisposeAsync();
         }
 
+        private void ResetServerStatus()
+        {
+            LblStatus.Text = _serverStatusDefault;
+        }
+
         private void Bridge_Ready(object? sender, EventArgs e)
         {
             Dispatcher.Invoke(() =>
@@ -227,6 +246,13 @@ namespace TanieSC_YT_Player
                     txt += " — " + snap.ErrorMessage;
 
                 LblEngine.Text = txt;
+
+                // Error has cleared / player is healthy again — reset Server status.
+                if (snap.ParsedStatus != PlayerStatus.Error &&
+                    string.IsNullOrEmpty(snap.ErrorMessage))
+                {
+                    ResetServerStatus();
+                }
             });
         }
 
@@ -241,6 +267,91 @@ namespace TanieSC_YT_Player
                     $"state = {t.State}   t = {t.Position:F1} s / {t.Duration:F1} s";
             });
         }
+
+        private async void MicButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_bridge is null) return;
+
+            if (_voiceListening)
+            {
+                await _bridge.StopVoiceSearchAsync();
+                UpdateMicButton(false);
+                StatusSearch.Text = "Voice search cancelled.";
+                return;
+            }
+
+            UpdateMicButton(true);
+            StatusSearch.Text = "🎤 Listening…";
+            await _bridge.StartVoiceSearchAsync();
+        }
+
+        private void Bridge_VoiceResult(object? sender, VoiceResultEventArgs e)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (e.IsError)
+                {
+                    _voiceListening = false;
+                    UpdateMicButton(false);
+                    StatusSearch.Text = "Voice: " + DescribeVoiceError(e.ErrorMessage);
+                    return;
+                }
+
+                if (e.IsFinal)
+                {
+                    _voiceListening = false;
+                    UpdateMicButton(false);
+
+                    var text = e.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        StatusSearch.Text = "Voice: nothing heard.";
+                        return;
+                    }
+
+                    SearchBox.Text = text;
+                    StatusSearch.Text = $"Heard: \"{text}\"";
+                    _ = RunSearchAsync();       // fire the search immediately
+                }
+                else
+                {
+                    // interim result — live feedback, don't touch the search box
+                    StatusSearch.Text = "🎤 " + e.Text + " …";
+                }
+            });
+        }
+
+        private void UpdateMicButton(bool listening)
+        {
+            _voiceListening = listening;
+
+            if (listening)
+            {
+                MicButton.Content = "⏹";
+                MicButton.Background = new SolidColorBrush(Color.FromRgb(0x1F, 0x3A, 0x57));
+                MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x7F, 0xD1, 0xFF));
+                MicButton.ToolTip = "Stop listening";
+            }
+            else
+            {
+                MicButton.Content = "🎤";
+                MicButton.ClearValue(BackgroundProperty);
+                MicButton.ClearValue(BorderBrushProperty);
+                MicButton.ToolTip = "Search by voice";
+            }
+        }
+
+        private static string DescribeVoiceError(string raw) => raw switch
+        {
+            "not-allowed" => "microphone permission denied",
+            "service-not-allowed" => "speech service unavailable in this WebView2",
+            "no-speech" => "no speech detected — try again",
+            "audio-capture" => "no microphone found",
+            "network" => "speech service unreachable",
+            "aborted" => "stopped",
+            "language-not-supported" => "language not supported",
+            _ => raw
+        };
 
         private void Bridge_ErrorOccurred(object? sender, PlayerErrorEventArgs e)
             => Dispatcher.Invoke(() => LblStatus.Text = "Player error: " + e.Message);
@@ -261,7 +372,8 @@ namespace TanieSC_YT_Player
 
                 if (_proxy.UpdateUrl(_currentAudioProxy, freshAudioUrl, "audio/mp4"))
                 {
-                    LblStatus.Text = "Audio stream refreshed.";
+                    //LblStatus.Text = "Audio stream refreshed.";
+                    ResetServerStatus();
                     await _bridge.RefreshAudioAsync(e.Position);
                 }
                 else
@@ -697,6 +809,8 @@ namespace TanieSC_YT_Player
                     title: t.Title,
                     author: t.Author);
 
+                ResetServerStatus();
+
                 // Swap current track & restore its saved key (0/0 if none).
                 _currentTrack = t;
 
@@ -714,7 +828,7 @@ namespace TanieSC_YT_Player
                 _currentVideoProxy = newVideoProxy;
                 _currentAudioProxy = newAudioProxy;
 
-                StatusSearch.Text = "Playing.";
+                StatusSearch.Text = "Playing - " + t.Title;
             }
             catch (Exception ex)
             {

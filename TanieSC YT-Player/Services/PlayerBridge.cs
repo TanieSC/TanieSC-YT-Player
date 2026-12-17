@@ -158,6 +158,13 @@ namespace TanieSC_YT_Player.Services
         public string TrackId { get; init; } = "";
     }
 
+    public sealed class VoiceResultEventArgs : EventArgs
+    {
+        public string Text { get; init; } = "";
+        public bool IsFinal { get; init; }
+        public bool IsError { get; init; }
+        public string ErrorMessage { get; init; } = "";
+    }
 
     /// <summary>
     /// The bridge between C# (this WPF app) and JavaScript (the player page
@@ -226,6 +233,9 @@ namespace TanieSC_YT_Player.Services
 
         /// <summary>Fires when the page detects a critical audio stall.</summary>
         public event EventHandler<PlayerStallEventArgs>? StallDetected;
+
+        /// <summary>Fires on interim and final speech-recognition results, and on errors.</summary>
+        public event EventHandler<VoiceResultEventArgs>? VoiceResult;
 
         /// <summary>Fires for debug messages (like "worklet loaded").</summary>
         public event EventHandler<string>? LogMessage;
@@ -333,6 +343,16 @@ namespace TanieSC_YT_Player.Services
                         });
                         break;
 
+                    case "voice":
+                        VoiceResult?.Invoke(this, new VoiceResultEventArgs
+                        {
+                            Text = GetString(root, "text") ?? "",
+                            IsFinal = GetBool(root, "final"),
+                            IsError = GetBool(root, "error"),
+                            ErrorMessage = GetString(root, "message") ?? ""
+                        });
+                        break;
+
                     case "log":
                         // Debug/diagnostic message. MainWindow writes these
                         // to player.log for later inspection.
@@ -432,6 +452,12 @@ namespace TanieSC_YT_Player.Services
         /// </summary>
         public Task SetAudioOffsetAsync(double milliseconds)
             => ExecuteAsync($"window.ytp && window.ytp.setAudioOffset({Num(milliseconds)});");
+
+        public Task StartVoiceSearchAsync()
+            => ExecuteAsync("window.ytp && window.ytp.startVoiceSearch();");
+
+        public Task StopVoiceSearchAsync()
+            => ExecuteAsync("window.ytp && window.ytp.stopVoiceSearch();");
 
         /// <summary>
         /// Tell the page that the proxy has a fresh URL behind the audio key.
