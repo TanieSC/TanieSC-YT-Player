@@ -430,6 +430,7 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
                     <!--  COLUMN 0 : PITCH / KEY  -->
@@ -488,6 +489,81 @@
                         <TextBlock x:Name="LblStatus" Style="{StaticResource ValueSmall}" 
                                    Text="Ready." TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
+                    <!-- INTERMISSION MUSIC (local, independent of WebView2) -->
+                    <Border Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="5"
+                            Margin="0,12,0,0" Padding="10,8"
+                            Background="#14141A" BorderBrush="#2A2A34" BorderThickness="1" CornerRadius="6">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Row 0: transport controls -->
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="INTERMISSION MUSIC"
+                                       Style="{StaticResource Header}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,12,0"/>
+
+                            <CheckBox x:Name="ChkIntermission" Grid.Row="0" Grid.Column="1"
+                                      Content="Enabled"
+                                      IsChecked="True"
+                                      VerticalAlignment="Center"
+                                      Click="ChkIntermission_Click"/>
+
+                            <TextBlock x:Name="LblIntermissionTrack" Grid.Row="0" Grid.Column="2"
+                                       VerticalAlignment="Center"
+                                       Margin="12,0,0,0"
+                                       Foreground="#8A8A9A"
+                                       Text="Off"
+                                       TextTrimming="CharacterEllipsis"/>
+
+                            <Button Grid.Row="0" Grid.Column="3"
+                                    Content="⏭"
+                                    Width="34"
+                                    Margin="8,0,6,0"
+                                    ToolTip="Skip to next intermission track"
+                                    Click="BtnIntermissionSkip_Click"/>
+
+                            <Button x:Name="BtnPickIntermissionFolder"
+                                    Grid.Row="0" Grid.Column="4"
+                                    Content="📁 Pick folder…"
+                                    Click="BtnPickIntermissionFolder_Click"
+                                    Margin="0"/>
+
+                            <!-- Row 1: dedicated background-music volume (does NOT follow master) -->
+                            <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="5" Margin="0,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock Grid.Column="0" Text="BG volume"
+                                           Style="{StaticResource Caption}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,8,0"/>
+
+                                <TextBlock x:Name="LblIntermissionVolume" Grid.Column="1"
+                                           Style="{StaticResource Value}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,10,0"
+                                           Text="30"/>
+
+                                <Slider x:Name="SlIntermissionVolume" Grid.Column="2"
+                                        Minimum="0" Maximum="100" Value="30"
+                                        VerticalAlignment="Center"
+                                        ValueChanged="SlIntermissionVolume_ValueChanged"/>
+                            </Grid>
+                        </Grid>
+                    </Border>
                 </Grid>
             </Border>
         </Grid>

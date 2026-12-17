@@ -65,10 +65,34 @@ namespace TanieSC_YT_Player
         private static readonly SolidColorBrush ShuffleOnBg = new(Color.FromRgb(0x1F, 0x3A, 0x57)); // matches selected item
         private static readonly SolidColorBrush ShuffleOnBorder = new(Color.FromRgb(0x7F, 0xD1, 0xFF));
         private static readonly SolidColorBrush ShuffleOnText = new(Color.FromRgb(0x7F, 0xD1, 0xFF));
+        private readonly IntermissionPlayer _intermission = new();
+        private bool _intermissionEnabled;
+        private bool _intermissionSuppressed;   // true while a YouTube track is loaded/playing
+        private string _intermissionFolder = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TanieSC_YT_Player", "Intermission");
 
         public MainWindow()
         {
             InitializeComponent();
+
+            try { System.IO.Directory.CreateDirectory(_intermissionFolder); } catch { }
+
+            _intermissionEnabled = ChkIntermission.IsChecked == true;
+            _intermission.SetVolume(SlIntermissionVolume.Value / 100.0);
+
+            _intermission.TrackChanged += f => Dispatcher.Invoke(() =>
+                LblIntermissionTrack.Text = "♪  " + System.IO.Path.GetFileNameWithoutExtension(f));
+            _intermission.ErrorOccurred += msg => Dispatcher.Invoke(() =>
+                LblIntermissionTrack.Text = "Intermission error: " + msg);
+
+            BtnPickIntermissionFolder.ToolTip = _intermissionFolder;
+
+            // Scan the folder once at startup so the playlist is ready immediately.
+            _intermission.ScanFolder(_intermissionFolder);
+            if (_intermissionEnabled && _intermission.Count > 0)
+                LblIntermissionTrack.Text = $"{_intermission.Count} file(s) loaded";
+
             ResultsList.ItemsSource = _results;
             FavoritesList.ItemsSource = _favoritesView;   // ← was _favorites
 
@@ -92,6 +116,8 @@ namespace TanieSC_YT_Player
 
             Loaded += OnLoaded;
             Closed += OnClosed;
+            // Initial idle-start (after window is up).
+            Loaded += (_, __) => TryStartIntermission();
         }
 
         // =================================================================
@@ -252,6 +278,24 @@ namespace TanieSC_YT_Player
                     string.IsNullOrEmpty(snap.ErrorMessage))
                 {
                     ResetServerStatus();
+                }
+
+                if (snap.ParsedStatus == PlayerStatus.Playing)
+                {
+                    _intermission.Stop();
+                    _intermissionSuppressed = true;
+                }
+                else if (snap.ParsedStatus == PlayerStatus.Ended)
+                {
+                    _intermissionSuppressed = false;
+                    TryStartIntermission();
+                }
+                else if (snap.ParsedStatus == PlayerStatus.Ready)
+                {
+                    // Covers the Stop button (JS sets READY) and initial idle.
+                    // If a track is loaded, PlayTrackAsync already set suppressed=true,
+                    // so this TryStartIntermission does nothing.
+                    TryStartIntermission();
                 }
             });
         }
@@ -793,7 +837,11 @@ namespace TanieSC_YT_Player
 
             try
             {
+                // 1. Resolve streams FIRST — if YouTube rejects this (403, bot check,
+                //    unavailable, age-restricted), intermission keeps playing.
                 var (videoUrl, audioUrl) = await _yt.GetStreamsAsync(t.Id, ct);
+
+                ct.ThrowIfCancellationRequested();
 
                 var newVideoProxy = _proxy.Register(videoUrl, "video/mp4");
                 var newAudioProxy = (videoUrl == audioUrl)
@@ -801,6 +849,11 @@ namespace TanieSC_YT_Player
                     : _proxy.Register(audioUrl, "audio/mp4");
 
                 ct.ThrowIfCancellationRequested();
+
+                // 2. Only now silence intermission — the track is confirmed loadable.
+                //_intermission.Stop();
+                _intermission.Stop(advance: true);   // interrupted by YouTube → next time play the next file
+                _intermissionSuppressed = true;
 
                 await _bridge.LoadAsync(
                     videoUrl: newVideoProxy,
@@ -813,8 +866,6 @@ namespace TanieSC_YT_Player
 
                 // Swap current track & restore its saved key (0/0 if none).
                 _currentTrack = t;
-
-
                 ApplySavedPitch(t);
 
                 // Old track is replaced now, safe to unregister old proxies.
@@ -830,8 +881,26 @@ namespace TanieSC_YT_Player
 
                 StatusSearch.Text = "Playing - " + t.Title;
             }
+            catch (YoutubeExplode.Exceptions.VideoUnavailableException ex)
+            {
+                _intermissionSuppressed = false;
+                TryStartIntermission();
+                StatusSearch.Text = "Can't play this video: " + ex.Message;
+            }
+            catch (System.Net.Http.HttpRequestException ex) when ((int?)ex.StatusCode == 403)
+            {
+                _intermissionSuppressed = false;
+                TryStartIntermission();
+                StatusSearch.Text = "YouTube rejected the request (403). Try another result or update YoutubeExplode.";
+            }
+            catch (OperationCanceledException)
+            {
+                // User started another playback — do nothing.
+            }
             catch (Exception ex)
             {
+                _intermissionSuppressed = false;
+                TryStartIntermission();
                 StatusSearch.Text = "Load failed: " + ex.Message;
             }
             finally
@@ -848,6 +917,15 @@ namespace TanieSC_YT_Player
 
             if (_bridge is not null)
                 await _bridge.SetVolumeAsync(SlVolume.Value / 100.0);
+        }
+
+        private void SlIntermissionVolume_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (LblIntermissionVolume is not null)
+                LblIntermissionVolume.Text = ((int)SlIntermissionVolume.Value).ToString();
+
+            if (_intermission is not null)
+                _intermission.SetVolume(SlIntermissionVolume.Value / 100.0);
         }
 
         private void SlSemitones_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdatePitchLabelsAndSend();
@@ -991,6 +1069,9 @@ namespace TanieSC_YT_Player
         private async void BtnStop_Click(object sender, RoutedEventArgs e)
         {
             if (_bridge is not null) await _bridge.StopAsync();
+
+            _intermissionSuppressed = false;
+            TryStartIntermission();
         }
 
         private async void BtnSeekBack_Click(object sender, RoutedEventArgs e)
@@ -1019,6 +1100,73 @@ namespace TanieSC_YT_Player
             var v = Math.Round((SlTempo.Value + 0.05) / 0.01) * 0.01;
             SlTempo.Value = Math.Min(SlTempo.Maximum, v);
             if (_bridge is not null) await _bridge.SetTempoAsync(SlTempo.Value);
+        }
+
+        private void ChkIntermission_Click(object sender, RoutedEventArgs e)
+        {
+            _intermissionEnabled = ChkIntermission.IsChecked == true;
+
+            if (!_intermissionEnabled)
+            {
+                _intermission.Stop();
+                LblIntermissionTrack.Text = "Off";
+                return;
+            }
+
+            _intermission.ScanFolder(_intermissionFolder);
+            if (_intermission.Count == 0)
+            {
+                LblIntermissionTrack.Text = "No audio files in folder — click 📁 to pick one";
+                return;
+            }
+
+            LblIntermissionTrack.Text = $"{_intermission.Count} file(s) loaded";
+            TryStartIntermission();
+        }
+
+        private void BtnPickIntermissionFolder_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new Microsoft.Win32.OpenFolderDialog
+            {
+                Title = "Pick a folder with local audio files",
+                InitialDirectory = _intermissionFolder
+            };
+
+            if (dlg.ShowDialog() != true) return;
+
+            _intermissionFolder = dlg.FolderName;
+            BtnPickIntermissionFolder.ToolTip = _intermissionFolder;
+
+            _intermission.ScanFolder(_intermissionFolder);
+            LblIntermissionTrack.Text = _intermission.Count == 0
+                ? "No audio files in folder"
+                : $"{_intermission.Count} file(s) loaded";
+
+            if (_intermissionEnabled)
+                TryStartIntermission();
+        }
+
+        private void BtnIntermissionSkip_Click(object sender, RoutedEventArgs e)
+        {
+            if (_intermissionEnabled && _intermission.Count > 0)
+                _intermission.Next();
+        }
+
+        private void TryStartIntermission()
+        {
+            if (!_intermissionEnabled) return;
+            if (_intermissionSuppressed) return;
+
+            if (_intermission.Count == 0)
+                _intermission.ScanFolder(_intermissionFolder);
+
+            if (_intermission.Count == 0)
+            {
+                LblIntermissionTrack.Text = "No audio files in folder — click 📁 to pick one";
+                return;
+            }
+
+            _intermission.Play();
         }
     }
 }
