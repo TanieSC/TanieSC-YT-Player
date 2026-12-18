@@ -1148,9 +1148,36 @@ namespace TanieSC_YT_Player
 
         private void BtnIntermissionSkip_Click(object sender, RoutedEventArgs e)
         {
-            if (_intermissionEnabled && _intermission.Count > 0)
-                _intermission.Next();
+            if (!_intermissionEnabled)
+            {
+                LblIntermissionTrack.Text = "Enable intermission first";
+                return;
+            }
+
+            // YouTube track is loaded/playing — skip must not start audio.
+            if (_intermissionSuppressed)
+            {
+                LblIntermissionTrack.Text = "YouTube is playing";
+                return;
+            }
+
+            if (_intermission.Count == 0)
+            {
+                _intermission.ScanFolder(_intermissionFolder);
+                if (_intermission.Count == 0)
+                {
+                    LblIntermissionTrack.Text = "No audio files in folder — click 📁 to pick one";
+                    return;
+                }
+            }
+
+            _intermission.Next();
         }
+        //private void BtnIntermissionSkip_Click(object sender, RoutedEventArgs e)
+        //{
+        //    if (_intermissionEnabled && _intermission.Count > 0)
+        //        _intermission.Next();
+        //}
 
         private void TryStartIntermission()
         {
